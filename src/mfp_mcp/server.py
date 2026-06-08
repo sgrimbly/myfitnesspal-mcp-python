@@ -727,15 +727,21 @@ class QuickAddInput(BaseModel):
 
 
 class DeleteEntryInput(BaseModel):
-    """Input model for deleting (or listing) diary entries created via this server."""
+    """Input model for deleting (or listing) diary entries."""
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
     entry_id: Optional[str] = Field(
         default=None,
-        description="UUID of the diary entry to delete. Obtained from a previous "
-        "mfp_quick_add / mfp_add_food_to_diary response, or from this tool's listing. "
-        "If omitted, the tool lists deletable entries instead of deleting.",
+        description="ID of the diary entry to delete. Either a numeric food-entry id "
+        "(from this tool's listing — works for any entry, including ones logged on your "
+        "phone) or a UUID (from a previous mfp_quick_add / mfp_add_food_to_diary "
+        "response). If omitted, the tool lists the day's deletable entries instead.",
+    )
+    date: Optional[str] = Field(
+        default=None,
+        description="Date in YYYY-MM-DD format. Defaults to today if not specified.",
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
     )
 
 
@@ -951,6 +957,103 @@ def remove_entry_from_log(entry_id) -> None:
             json.dump(log, f, indent=2)
     except Exception as e:
         logger.warning(f"Failed to update entry log: {e}")
+
+
+# ---- Legacy (classic-web) listing + delete --------------------------------
+# The JSON API exposes per-entry UUIDs only at creation time, so to list and
+# delete arbitrary existing entries (e.g. ones logged on the phone) we scrape
+# the classic diary page, which carries a numeric food_entry_id per row, and
+# delete via /food/remove/{id}. Both calls must omit X-Requested-With (it
+# triggers a 302 to /account/login) and send the page's csrf-token meta as
+# X-CSRF-Token.
+
+
+def _diary_page(client, target_date: date):
+    """Fetch the classic diary page; return (document, url)."""
+    from urllib import parse
+
+    url = parse.urljoin(
+        client.BASE_URL_SECURE,
+        f"food/diary/{client.effective_username}?date={target_date.strftime('%Y-%m-%d')}",
+    )
+    return client._get_document_for_url(url), url
+
+
+def _diary_csrf(doc) -> Optional[str]:
+    """Extract the Rails csrf-token meta from a diary document."""
+    tokens = doc.xpath("//meta[@name='csrf-token']/@content")
+    return tokens[0] if tokens else None
+
+
+def list_diary_entries(client, target_date: date) -> List[Dict[str, Any]]:
+    """List every food entry on the diary for a date, with its numeric id.
+
+    Walks the classic diary table, tracking the current meal from the
+    meal_header rows. Returns dicts of {id, name, meal, calories}.
+    """
+    doc, _ = _diary_page(client, target_date)
+    entries: List[Dict[str, Any]] = []
+    current_meal = None
+    for tr in doc.xpath("//tr"):
+        cls = tr.get("class") or ""
+        if "meal_header" in cls:
+            tds = tr.findall("td")
+            if tds:
+                current_meal = (tds[0].text_content() or "").strip().split("\n")[0]
+            continue
+        remove = tr.xpath(".//a[contains(@href, '/food/remove/')]")
+        if not remove:
+            continue
+        nid = remove[0].get("href").split("/food/remove/")[1]
+        name_link = tr.xpath(".//a[@data-food-entry-id]")
+        if name_link:
+            name = name_link[0].text_content().strip()
+        else:
+            tds = tr.findall("td")
+            name = (tds[0].text_content().strip().split("\n")[0]) if tds else "?"
+        calories = None
+        tds = tr.findall("td")
+        if len(tds) >= 2:
+            ctext = (tds[1].text_content() or "").strip().replace(",", "")
+            try:
+                calories = float(ctext)
+            except ValueError:
+                calories = ctext or None
+        entries.append(
+            {"id": nid, "name": name, "meal": current_meal, "calories": calories}
+        )
+    return entries
+
+
+def delete_food_entry_legacy(client, numeric_id: str, target_date: date) -> None:
+    """Delete a diary entry by its numeric food_entry_id via /food/remove/{id}.
+
+    Works for any entry (including ones logged elsewhere), unlike the UUID-based
+    API delete. On success the endpoint 302-redirects to the diary; a redirect
+    to /account/login means the request was rejected.
+    """
+    from urllib import parse
+
+    doc, durl = _diary_page(client, target_date)
+    csrf = _diary_csrf(doc)
+    if not csrf:
+        raise RuntimeError("Could not find csrf-token on the diary page.")
+    resp = client.session.request(
+        "DELETE",
+        parse.urljoin(client.BASE_URL_SECURE, f"food/remove/{numeric_id}"),
+        headers={"X-CSRF-Token": csrf, "Referer": durl},
+        allow_redirects=False,
+    )
+    location = resp.headers.get("Location", "")
+    if "login" in location:
+        raise RuntimeError(
+            "Session not accepted for delete (login redirect). Refresh cookies."
+        )
+    if resp.status_code not in (200, 204, 302):
+        raise RuntimeError(
+            f"Failed to delete entry {numeric_id}: HTTP {resp.status_code}"
+        )
+    remove_entry_from_log(numeric_id)
 
 
 def _post_food_entry(
@@ -1782,43 +1885,47 @@ async def mfp_quick_add(params: QuickAddInput) -> str:
 )
 async def mfp_delete_entry(params: DeleteEntryInput) -> str:
     """
-    Delete a diary entry, or list the entries that can be deleted.
+    Delete a diary entry, or list the day's entries so one can be chosen.
 
-    Call with `entry_id` (a UUID returned by mfp_quick_add or
-    mfp_add_food_to_diary) to remove that entry. Call with no arguments to list
-    the recent entries created through this server.
+    Call with no arguments to list every food entry on the diary for the date,
+    each with an `id`. Then call again with that `id` as `entry_id` to delete it.
+    This works for ANY entry, including ones logged on the phone app — not only
+    ones created through this server.
 
-    Note: only entries added via this server can be deleted, because the
-    MyFitnessPal read API does not expose per-entry UUIDs for existing entries.
-    Entries logged elsewhere (e.g. the phone app) must be deleted in that app.
+    `entry_id` accepts either a numeric food-entry id (from the listing) or a
+    UUID (returned by mfp_quick_add / mfp_add_food_to_diary); the right delete
+    path is chosen automatically.
 
     Args:
-        params: DeleteEntryInput with an optional entry_id.
+        params: DeleteEntryInput with an optional entry_id and date.
 
     Returns:
-        str: JSON confirmation of the deletion, or a list of deletable entries.
+        str: JSON confirmation of the deletion, or a list of the day's entries.
     """
     try:
         client = get_mfp_client()
+        target_date = parse_date(params.date)
 
         if params.entry_id:
-            delete_diary_entry(client, params.entry_id)
+            eid = params.entry_id.strip()
+            if "-" in eid:
+                # UUID -> modern JSON API delete (entries created via this server)
+                delete_diary_entry(client, eid)
+            else:
+                # numeric food_entry_id -> classic /food/remove (any entry)
+                delete_food_entry_legacy(client, eid, target_date)
             return json.dumps(
-                {
-                    "success": True,
-                    "message": f"Deleted diary entry {params.entry_id}",
-                    "entry_id": params.entry_id,
-                },
+                {"success": True, "message": f"Deleted diary entry {eid}", "entry_id": eid},
                 indent=2,
             )
 
-        recent = list(reversed(load_entry_log()))[:25]
+        entries = list_diary_entries(client, target_date)
         return json.dumps(
             {
-                "deletable_entries": recent,
-                "count": len(recent),
-                "note": "Pass one of these 'id' values as entry_id to delete it. "
-                "Only entries created through this server are listed.",
+                "date": target_date.strftime("%Y-%m-%d"),
+                "entries": entries,
+                "count": len(entries),
+                "note": "Pass an entry's 'id' as entry_id to delete it.",
             },
             indent=2,
         )
