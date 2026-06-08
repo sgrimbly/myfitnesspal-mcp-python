@@ -745,6 +745,19 @@ class DeleteEntryInput(BaseModel):
     )
 
 
+class GetFavoritesInput(BaseModel):
+    """Input model for listing recent / frequent / saved foods."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    limit: int = Field(
+        default=20,
+        ge=1,
+        le=100,
+        description="Maximum number of foods to return.",
+    )
+
+
 # ============================================================================
 # Diary Entry Creation Helper Functions
 # ============================================================================
@@ -1054,6 +1067,99 @@ def delete_food_entry_legacy(client, numeric_id: str, target_date: date) -> None
             f"Failed to delete entry {numeric_id}: HTTP {resp.status_code}"
         )
     remove_entry_from_log(numeric_id)
+
+
+# ---- Favorite-food collections (recent / frequent / saved) -----------------
+# The add-to-diary page loads these via AJAX tab endpoints (/food/load_recent,
+# /food/load_most_used, /food/load_my_foods). They POST meal/base_index/page and
+# DO require X-Requested-With (the opposite of /food/add), plus the page's
+# csrf-token meta as X-CSRF-Token, and a js-capable Accept header.
+
+
+def _favorites_headers(client, meal_index: int = 1) -> Dict[str, str]:
+    from urllib import parse
+
+    add_page = parse.urljoin(
+        client.BASE_URL_SECURE, f"food/add_to_diary?meal={meal_index}"
+    )
+    doc = client._get_document_for_url(add_page)
+    csrf = doc.xpath("string(//meta[@name='csrf-token']/@content)")
+    return {
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": add_page,
+        "Origin": client.BASE_URL_SECURE.rstrip("/"),
+        "X-CSRF-Token": csrf,
+        "Accept": "text/javascript, text/html, application/xml, text/xml, */*",
+    }
+
+
+def load_favorite_foods(
+    client, category: str, limit: int = 20, meal_index: int = 1
+) -> List[Dict[str, Any]]:
+    """List recent / most_used / my_foods via the legacy add-page AJAX endpoints.
+
+    `category` is one of "recent", "most_used", "my_foods". Returns dicts of
+    {name, food_id, default_serving, weight_id, n_servings}. `food_id` is the
+    classic id accepted by /food/add; My Foods are private and do not appear in
+    mfp_search_food, so this is the only way to reach them programmatically.
+    """
+    from urllib import parse
+    import lxml.html
+
+    endpoint = parse.urljoin(client.BASE_URL_SECURE, f"food/load_{category}")
+    headers = _favorites_headers(client, meal_index)
+    items: List[Dict[str, Any]] = []
+    seen = set()
+    page = 1
+    while len(items) < limit and page <= 20:
+        resp = client.session.post(
+            endpoint,
+            data={"meal": str(meal_index), "base_index": str(len(items)), "page": str(page)},
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            break
+        rows = lxml.html.fromstring(resp.text).xpath("//tr[@class='favorite']")
+        if not rows:
+            break
+        new = 0
+        for tr in rows:
+            fid = tr.xpath(".//input[contains(@name,'[food_id]')]/@value")
+            fid = fid[0] if fid else None
+            if not fid or fid in seen:
+                continue
+            seen.add(fid)
+            new += 1
+            name = None
+            for td in tr.xpath("./td"):
+                if not td.xpath(".//input|.//select|.//label") and td.text_content().strip():
+                    name = td.text_content().strip()
+                    break
+            serving = weight_id = None
+            n_servings = 0
+            sel = tr.xpath(".//select[contains(@name,'[weight_id]')]")
+            if sel:
+                opts = sel[0].xpath(".//option")
+                n_servings = len(opts)
+                chosen = [o for o in opts if o.get("selected") is not None] or opts[:1]
+                if chosen:
+                    serving = " ".join(chosen[0].text_content().split())
+                    weight_id = chosen[0].get("value")
+            items.append(
+                {
+                    "name": name,
+                    "food_id": fid,
+                    "default_serving": serving,
+                    "weight_id": weight_id,
+                    "n_servings": n_servings,
+                }
+            )
+            if len(items) >= limit:
+                break
+        if new == 0:
+            break
+        page += 1
+    return items
 
 
 def _post_food_entry(
@@ -1932,6 +2038,92 @@ async def mfp_delete_entry(params: DeleteEntryInput) -> str:
 
     except Exception as e:
         return f"Error deleting entry: {str(e)}"
+
+
+def _format_favorites(title: str, items: List[Dict[str, Any]]) -> str:
+    """Render a favorites list as JSON for the model to act on."""
+    return json.dumps(
+        {
+            "collection": title,
+            "count": len(items),
+            "foods": items,
+            "note": "Each food's 'name' can be re-logged via mfp_search_food + "
+            "mfp_add_food_to_diary. Private 'My Foods' may not appear in search.",
+        },
+        indent=2,
+    )
+
+
+@mcp.tool(
+    name="mfp_get_recent_foods",
+    annotations={
+        "title": "Get Recently Logged Foods",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def mfp_get_recent_foods(params: GetFavoritesInput) -> str:
+    """
+    List the foods you have logged most recently.
+
+    Useful for quickly re-logging repeat meals: surfaces the exact foods you ate
+    before, each with its name, classic food_id, and default serving.
+    """
+    try:
+        client = get_mfp_client()
+        items = load_favorite_foods(client, "recent", limit=params.limit)
+        return _format_favorites("Recent foods", items)
+    except Exception as e:
+        return f"Error fetching recent foods: {str(e)}"
+
+
+@mcp.tool(
+    name="mfp_get_frequent_foods",
+    annotations={
+        "title": "Get Frequently Logged Foods",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def mfp_get_frequent_foods(params: GetFavoritesInput) -> str:
+    """
+    List the foods you log most often (MyFitnessPal's "Frequent" list).
+    """
+    try:
+        client = get_mfp_client()
+        items = load_favorite_foods(client, "most_used", limit=params.limit)
+        return _format_favorites("Frequent foods", items)
+    except Exception as e:
+        return f"Error fetching frequent foods: {str(e)}"
+
+
+@mcp.tool(
+    name="mfp_get_my_foods",
+    annotations={
+        "title": "Get Saved (My) Foods",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def mfp_get_my_foods(params: GetFavoritesInput) -> str:
+    """
+    List your saved custom foods ("My Foods").
+
+    These are private to your account and generally do NOT appear in
+    mfp_search_food, so this is the way to discover them.
+    """
+    try:
+        client = get_mfp_client()
+        items = load_favorite_foods(client, "my_foods", limit=params.limit)
+        return _format_favorites("My Foods", items)
+    except Exception as e:
+        return f"Error fetching My Foods: {str(e)}"
 
 
 @mcp.tool(

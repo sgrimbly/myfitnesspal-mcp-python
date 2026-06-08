@@ -210,3 +210,6 @@ __marimo__/
 cookies.json
 .mfp_mcp/
 *.mfp_mcp
+
+# macOS
+.DS_Store
