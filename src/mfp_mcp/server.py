@@ -41,6 +41,13 @@ mcp = FastMCP("myfitnesspal_mcp")
 # Configuration paths
 CONFIG_DIR = Path.home() / ".mfp_mcp"
 COOKIES_FILE = CONFIG_DIR / "cookies.json"
+# Local log of diary entries created through this server, recording each
+# entry's UUID so it can be deleted later (the MFP read API does not expose
+# per-entry UUIDs for existing entries).
+ENTRIES_FILE = CONFIG_DIR / "entries.json"
+
+# Base URL for MyFitnessPal's authenticated JSON API (Bearer + session cookie).
+MFP_API_BASE = "https://www.myfitnesspal.com/"
 
 
 # ============================================================================
@@ -685,110 +692,380 @@ class SetWaterInput(BaseModel):
     )
 
 
+class QuickAddInput(BaseModel):
+    """Input model for a quick-add diary entry (calories + optional macros)."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    calories: float = Field(
+        ...,
+        description="Total calories (energy) for this entry.",
+        ge=0,
+        le=10000,
+    )
+    meal: str = Field(
+        default="Breakfast",
+        description="Meal name. Must match one of the user's MyFitnessPal meals "
+        "(use mfp_get_diary or mfp_delete_entry's listing to discover them).",
+    )
+    name: Optional[str] = Field(
+        default=None,
+        description="Optional label for what was eaten (e.g. 'Medium banana'). "
+        "Recorded locally for reference; MyFitnessPal still shows these as 'Quick Add'.",
+    )
+    carbs: Optional[float] = Field(default=None, description="Carbohydrates in grams.", ge=0)
+    fat: Optional[float] = Field(default=None, description="Fat in grams.", ge=0)
+    protein: Optional[float] = Field(default=None, description="Protein in grams.", ge=0)
+    sugar: Optional[float] = Field(default=None, description="Sugar in grams.", ge=0)
+    fiber: Optional[float] = Field(default=None, description="Fibre in grams.", ge=0)
+    sodium: Optional[float] = Field(default=None, description="Sodium in milligrams.", ge=0)
+    date: Optional[str] = Field(
+        default=None,
+        description="Date in YYYY-MM-DD format. Defaults to today if not specified.",
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+    )
+
+
+class DeleteEntryInput(BaseModel):
+    """Input model for deleting (or listing) diary entries created via this server."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    entry_id: Optional[str] = Field(
+        default=None,
+        description="UUID of the diary entry to delete. Obtained from a previous "
+        "mfp_quick_add / mfp_add_food_to_diary response, or from this tool's listing. "
+        "If omitted, the tool lists deletable entries instead of deleting.",
+    )
+
+
 # ============================================================================
 # Diary Entry Creation Helper Functions
 # ============================================================================
 
 
-def add_food_to_diary(
-    client, mfp_id: str, meal: str, target_date: date, quantity: float = 1.0, unit: Optional[str] = None
-) -> None:
+def _api_headers(client, json_body: bool = False) -> Dict[str, str]:
+    """Build authenticated headers for MyFitnessPal's JSON API.
+
+    Uses the Bearer access token the library already mints from the session
+    cookie, plus the client/user id headers the web app sends.
     """
-    Add a food item to the diary for a specific date and meal.
-    
-    Args:
-        client: Authenticated myfitnesspal.Client instance
-        mfp_id: MyFitnessPal food item ID
-        meal: Meal name (Breakfast, Lunch, Dinner, Snacks)
-        target_date: Date to add the food entry
-        quantity: Number of servings (default 1.0)
-        unit: Optional unit/serving size description
-    
-    Raises:
-        RuntimeError: If the operation fails
+    headers = {
+        "Authorization": f"Bearer {client.access_token}",
+        "mfp-client-id": "mfp-main-js",
+        "Accept": "application/json",
+    }
+    if client.user_id:
+        headers["mfp-user-id"] = client.user_id
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def get_meal_names(client) -> List[str]:
+    """Return the user's configured meal names (these can be customised in MFP)."""
+    md = client.user_metadata or {}
+    prefs = md.get("diary_preferences", {}) if isinstance(md, dict) else {}
+    names = prefs.get("meal_names")
+    return names or ["Breakfast", "Lunch", "Dinner", "Snacks"]
+
+
+def resolve_meal_name(client, meal: str) -> str:
+    """Map a requested meal to one of the user's actual meal names.
+
+    The API silently files entries under meal 0 when the name doesn't match,
+    so we validate up front and fail loudly with the valid options instead.
+    """
+    names = get_meal_names(client)
+    want = (meal or "").strip().lower()
+    for name in names:
+        if name.lower() == want:
+            return name
+    for name in names:
+        if name.lower().startswith(want) and want:
+            return name
+    raise RuntimeError(
+        f"Unknown meal '{meal}'. Your MyFitnessPal meals are: {', '.join(names)}"
+    )
+
+
+def get_food_nutrition(client, mfp_id: str):
+    """Fetch (name, base nutritional_contents, serving_sizes) for a food id.
+
+    Uses the modern foods endpoint, which returns real macros (the legacy
+    HTML scrape returns empty nutrition).
     """
     from urllib import parse
-    
+
+    url = parse.urljoin(MFP_API_BASE, f"api/services/foods?ids[]={mfp_id}")
+    resp = client.session.get(url, headers=_api_headers(client))
+    if resp.status_code != 200 or not resp.headers.get("Content-Type", "").startswith(
+        "application/json"
+    ):
+        raise RuntimeError(f"Could not fetch food details (HTTP {resp.status_code})")
+    data = resp.json()
+    items = data.get("items", data) if isinstance(data, dict) else data
+    if not items:
+        raise RuntimeError(f"Food {mfp_id} not found")
+    food = items[0].get("item", items[0]) if isinstance(items[0], dict) else {}
+    name = food.get("description") or food.get("name") or "Food item"
+    version = food.get("version")
+    nutrition = food.get("nutritional_contents", {}) or {}
+    servings = food.get("serving_sizes") or food.get("servings") or []
+    return name, version, nutrition, servings
+
+
+def _scale_nutrition(base: Dict[str, Any], scale: float) -> Dict[str, Any]:
+    """Scale a nutritional_contents dict, preserving MFP's energy sub-object shape."""
+    out: Dict[str, Any] = {}
+    energy = base.get("energy")
+    if isinstance(energy, dict):
+        out["energy"] = {
+            "unit": energy.get("unit", "calories"),
+            "value": round(float(energy.get("value", 0)) * scale),
+        }
+    elif energy is not None:
+        out["energy"] = {"value": round(float(energy) * scale), "unit": "calories"}
+    for key in ("carbohydrates", "fat", "protein", "sugar", "fiber", "sodium"):
+        if base.get(key) is not None:
+            out[key] = round(float(base[key]) * scale, 1)
+    return out
+
+
+def quick_add_to_diary(
+    client,
+    meal: str,
+    target_date: date,
+    nutrition: Dict[str, Any],
+    name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """POST a quick_add diary entry and return the created entry (incl. UUID).
+
+    `nutrition` must contain an 'energy' sub-dict; macros are optional. The
+    created entry's UUID is recorded to the local entry log so it can be
+    deleted later.
+    """
+    from urllib import parse
+
+    body = {
+        "items": [
+            {
+                "type": "quick_add",
+                "date": target_date.strftime("%Y-%m-%d"),
+                "meal_name": meal,
+                "nutritional_contents": nutrition,
+            }
+        ]
+    }
+    url = parse.urljoin(MFP_API_BASE, "api/services/diary")
+    resp = client.session.post(
+        url, headers=_api_headers(client, json_body=True), data=json.dumps(body)
+    )
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            "Session expired — refresh your cookies (run refresh-cookies.sh)."
+        )
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Failed to add diary entry: HTTP {resp.status_code} {resp.text[:200]}"
+        )
+    created = resp.json()
+    entry = created[0] if isinstance(created, list) and created else created
+    entry_id = entry.get("id") if isinstance(entry, dict) else None
+    energy = nutrition.get("energy", {})
+    calories = energy.get("value") if isinstance(energy, dict) else energy
+    date_str = target_date.strftime("%Y-%m-%d")
+    record_entry(entry_id, date_str, meal, name or "Quick Add", calories)
+    return {
+        "id": entry_id,
+        "name": name or "Quick Add",
+        "meal": meal,
+        "date": date_str,
+        "calories": calories,
+    }
+
+
+def delete_diary_entry(client, entry_id: str) -> None:
+    """DELETE a diary entry by its UUID."""
+    from urllib import parse
+
+    url = parse.urljoin(MFP_API_BASE, f"api/services/diary/{entry_id}")
+    resp = client.session.delete(url, headers=_api_headers(client))
+    if resp.status_code in (200, 204):
+        remove_entry_from_log(entry_id)
+        return
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            "Session expired — refresh your cookies (run refresh-cookies.sh)."
+        )
+    if resp.status_code == 404:
+        # Already gone (or never created via this server). Drop it from the log.
+        remove_entry_from_log(entry_id)
+        raise RuntimeError(f"Entry {entry_id} not found (already deleted?)")
+    raise RuntimeError(f"Failed to delete entry {entry_id}: HTTP {resp.status_code}")
+
+
+# ---- Local log of entries created through this server (for deletion) --------
+# The MFP read API only exposes per-meal aggregates, not per-entry UUIDs, so we
+# remember the UUIDs of entries we create here in order to delete them later.
+
+
+def load_entry_log() -> List[Dict[str, Any]]:
+    if not ENTRIES_FILE.exists():
+        return []
     try:
-        # Get the diary page for the target date to extract CSRF token
-        # Use the same method the library uses
-        date_str = target_date.strftime("%Y-%m-%d")
-        diary_url = parse.urljoin(
-            client.BASE_URL_SECURE,
-            f"food/diary/{client.effective_username}?date={date_str}"
-        )
-        
-        # Use the library's method to get the document
-        document = client._get_document_for_url(diary_url)
-        
-        # Extract authenticity token (same way the library does)
-        authenticity_token = document.xpath(
-            "(//input[@name='authenticity_token']/@value)[1]"
-        )
-        if not authenticity_token:
-            raise RuntimeError("Could not find authenticity token on diary page")
-        authenticity_token = authenticity_token[0]
-        
-        # Map meal names to meal indices (0=Breakfast, 1=Lunch, 2=Dinner, 3=Snacks)
-        meal_map = {
-            "breakfast": "0",
-            "lunch": "1",
-            "dinner": "2",
-            "snacks": "3",
-            "snack": "3",
-        }
-        meal_index = meal_map.get(meal.lower(), "0")
-        
-        # Build the URL for adding food
-        # MyFitnessPal uses /food/diary/{username}/add endpoint
-        add_food_url = parse.urljoin(
-            client.BASE_URL_SECURE,
-            f"food/diary/{client.effective_username}/add"
-        )
-        
-        # Prepare the data for the POST request
-        # Format matches what MyFitnessPal expects based on their form submissions
-        post_data = {
-            "authenticity_token": authenticity_token,
-            "date": date_str,
-            "meal": meal_index,
-            "food_id": mfp_id,
-            "quantity": str(quantity),
-        }
-        
-        if unit:
-            post_data["unit"] = unit
-        
-        # Add food to diary
-        headers = {
-            "Referer": diary_url,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-        
-        response = client.session.post(add_food_url, data=post_data, headers=headers)
-        response.raise_for_status()
-        
-        # Check response content for errors
-        if response.status_code != 200:
-            raise RuntimeError(f"Failed to add food: HTTP {response.status_code}")
-        
-        # MyFitnessPal might return success even with errors in content
-        # Log error indication without exposing full response content (may contain sensitive data)
-        content = response.text if hasattr(response, 'text') else response.content.decode('utf-8', errors='ignore')
-        if 'error' in content.lower() and 'success' not in content.lower():
-            logger.warning("Possible error in response from MyFitnessPal API")
-        
-        logger.info(f"Successfully added food {mfp_id} to {meal} for {target_date}")
-        
+        with open(ENTRIES_FILE) as f:
+            return json.load(f)
     except Exception as e:
-        # Don't expose internal error details to avoid leaking sensitive information
-        error_msg = str(e)
-        # Only include safe error information
-        if "HTTP" in error_msg or "status" in error_msg.lower():
-            raise RuntimeError(f"Failed to add food to diary: {error_msg}")
-        else:
-            raise RuntimeError("Failed to add food to diary. Please check your authentication and try again.")
+        logger.warning(f"Failed to read entry log: {e}")
+        return []
+
+
+def record_entry(entry_id, date_str, meal, name, calories) -> None:
+    if not entry_id:
+        return
+    ensure_config_dir()
+    log = load_entry_log()
+    log.append(
+        {
+            "id": entry_id,
+            "date": date_str,
+            "meal": meal,
+            "name": name,
+            "calories": calories,
+            "created_at": datetime.now().isoformat(),
+        }
+    )
+    log = log[-200:]  # keep the most recent 200 entries
+    try:
+        with open(ENTRIES_FILE, "w") as f:
+            json.dump(log, f, indent=2)
+    except Exception as e:
+        logger.warning(f"Failed to write entry log: {e}")
+
+
+def remove_entry_from_log(entry_id) -> None:
+    log = [e for e in load_entry_log() if e.get("id") != entry_id]
+    try:
+        with open(ENTRIES_FILE, "w") as f:
+            json.dump(log, f, indent=2)
+    except Exception as e:
+        logger.warning(f"Failed to update entry log: {e}")
+
+
+def _post_food_entry(
+    client, food_id, version, serving, meal, target_date, quantity, name
+) -> Optional[Dict[str, Any]]:
+    """POST a named food_entry. Returns the created entry dict, or None if rejected.
+
+    The food MUST be referenced by {id, version} together (food_id alone is
+    rejected), and the serving by {value, unit, nutrition_multiplier} (its id /
+    index / gram_weight are unpermitted). MyFitnessPal computes the calories
+    server-side from food + serving + servings, so we don't send nutrition.
+    """
+    from urllib import parse
+
+    body = {
+        "items": [
+            {
+                "type": "food_entry",
+                "date": target_date.strftime("%Y-%m-%d"),
+                "meal_name": meal,
+                "food": {"id": str(food_id), "version": str(version)},
+                "serving_size": {
+                    "value": serving.get("value", 1),
+                    "unit": serving.get("unit"),
+                    "nutrition_multiplier": serving.get("nutrition_multiplier", 1),
+                },
+                "servings": float(quantity),
+            }
+        ]
+    }
+    url = parse.urljoin(MFP_API_BASE, "api/services/diary")
+    resp = client.session.post(
+        url, headers=_api_headers(client, json_body=True), data=json.dumps(body)
+    )
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            "Session expired — refresh your cookies (run refresh-cookies.sh)."
+        )
+    if resp.status_code not in (200, 201):
+        logger.info(
+            f"food_entry rejected (HTTP {resp.status_code}); falling back to quick_add"
+        )
+        return None
+    created = resp.json()
+    entry = created[0] if isinstance(created, list) and created else created
+    entry_id = entry.get("id") if isinstance(entry, dict) else None
+    nc = entry.get("nutritional_contents", {}) if isinstance(entry, dict) else {}
+    energy = nc.get("energy", {})
+    calories = energy.get("value") if isinstance(energy, dict) else energy
+    if isinstance(calories, (int, float)):
+        calories = round(calories)
+    food_name = (entry.get("food") or {}).get("description") or name
+    date_str = target_date.strftime("%Y-%m-%d")
+    record_entry(entry_id, date_str, meal, food_name, calories)
+    return {
+        "id": entry_id,
+        "name": food_name,
+        "meal": meal,
+        "date": date_str,
+        "calories": calories,
+    }
+
+
+def add_food_to_diary(
+    client,
+    mfp_id: str,
+    meal: str,
+    target_date: date,
+    quantity: float = 1.0,
+    unit: Optional[str] = None,
+    serving_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Add a searched food to the diary as a proper *named* food entry.
+
+    Posts a food_entry that references the food by {id, version} plus the chosen
+    serving, so MyFitnessPal stores it under the real food name. Falls back to a
+    quick_add carrying the food's scaled macros only if the food_entry is
+    rejected (e.g. a food the API won't accept directly).
+
+    Returns the created entry dict (including its UUID).
+    """
+    name, version, base, servings = get_food_nutrition(client, mfp_id)
+
+    chosen = None
+    if servings:
+        if serving_id:
+            chosen = next(
+                (s for s in servings if str(s.get("id")) == str(serving_id)), None
+            )
+        if chosen is None and unit:
+            want = unit.lower()
+            chosen = next(
+                (
+                    s
+                    for s in servings
+                    if want in str(s.get("unit", "")).lower()
+                    or want in str(s.get("value", "")).lower()
+                ),
+                None,
+            )
+        if chosen is None:
+            chosen = servings[0]
+
+    # Preferred: a named food_entry referencing the food by id + version.
+    if version and chosen:
+        entry = _post_food_entry(
+            client, mfp_id, version, chosen, meal, target_date, quantity, name
+        )
+        if entry is not None:
+            return entry
+
+    # Fallback: quick_add carrying the food's macros, scaled by serving x quantity.
+    multiplier = float(chosen.get("nutrition_multiplier", 1) or 1) if chosen else 1.0
+    nutrition = _scale_nutrition(base, multiplier * float(quantity))
+    return quick_add_to_diary(client, meal, target_date, nutrition, name=name)
 
 
 def set_water_intake(client, target_date: date, cups: float) -> None:
@@ -1393,14 +1670,9 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        
-        # Normalize meal name (capitalize first letter)
-        meal = params.meal.strip().capitalize()
-        if meal.lower() == "snack":
-            meal = "Snacks"
-        
-        # Add food to diary
-        add_food_to_diary(
+        meal = resolve_meal_name(client, params.meal)
+
+        entry = add_food_to_diary(
             client=client,
             mfp_id=params.mfp_id,
             meal=meal,
@@ -1408,30 +1680,151 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
             quantity=params.quantity,
             unit=params.unit,
         )
-        
-        # Get food details for confirmation
-        try:
-            food_item = client.get_food_item_details(params.mfp_id)
-            food_name = getattr(food_item, "description", "Unknown Food")
-        except:
-            food_name = "Food item"
-        
+
         return json.dumps(
             {
                 "success": True,
-                "message": f"Successfully added {food_name} to {meal}",
-                "date": str(target_date),
+                "message": f"Added {entry['name']} ({entry['calories']} kcal) to {meal}",
+                "entry_id": entry["id"],
+                "date": entry["date"],
                 "meal": meal,
                 "food_id": params.mfp_id,
-                "food_name": food_name,
+                "food_name": entry["name"],
+                "calories": entry["calories"],
                 "quantity": params.quantity,
                 "unit": params.unit,
             },
             indent=2,
         )
-        
+
     except Exception as e:
         return f"Error adding food to diary: {str(e)}"
+
+
+@mcp.tool(
+    name="mfp_quick_add",
+    annotations={
+        "title": "Quick Add Calories & Macros",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
+async def mfp_quick_add(params: QuickAddInput) -> str:
+    """
+    Quick-add an entry to the food diary from calories (and optional macros).
+
+    This is the most reliable way to log food: it does not depend on finding a
+    matching database item, so it is ideal for estimate-based logging (e.g. the
+    user describes a meal and you estimate its calories and macros). Provide
+    macros when you can — MyFitnessPal stores and totals them.
+
+    The returned JSON includes the new entry's `entry_id` (a UUID); pass it to
+    mfp_delete_entry to undo the log.
+
+    Args:
+        params: QuickAddInput with calories (required), optional macros
+            (carbs/fat/protein/sugar/fiber/sodium), meal, optional name, and date.
+
+    Returns:
+        str: JSON confirmation including the created entry's UUID.
+    """
+    try:
+        client = get_mfp_client()
+        target_date = parse_date(params.date)
+        meal = resolve_meal_name(client, params.meal)
+
+        nutrition: Dict[str, Any] = {
+            "energy": {"value": round(params.calories), "unit": "calories"}
+        }
+        for key, value in (
+            ("carbohydrates", params.carbs),
+            ("fat", params.fat),
+            ("protein", params.protein),
+            ("sugar", params.sugar),
+            ("fiber", params.fiber),
+            ("sodium", params.sodium),
+        ):
+            if value is not None:
+                nutrition[key] = value
+
+        entry = quick_add_to_diary(
+            client, meal, target_date, nutrition, name=params.name
+        )
+        label = f" ({params.name})" if params.name else ""
+        return json.dumps(
+            {
+                "success": True,
+                "message": f"Added {entry['calories']} kcal to {meal}{label}",
+                "entry_id": entry["id"],
+                "date": entry["date"],
+                "meal": meal,
+                "name": entry["name"],
+                "calories": entry["calories"],
+            },
+            indent=2,
+        )
+
+    except Exception as e:
+        return f"Error in quick add: {str(e)}"
+
+
+@mcp.tool(
+    name="mfp_delete_entry",
+    annotations={
+        "title": "Delete Diary Entry",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def mfp_delete_entry(params: DeleteEntryInput) -> str:
+    """
+    Delete a diary entry, or list the entries that can be deleted.
+
+    Call with `entry_id` (a UUID returned by mfp_quick_add or
+    mfp_add_food_to_diary) to remove that entry. Call with no arguments to list
+    the recent entries created through this server.
+
+    Note: only entries added via this server can be deleted, because the
+    MyFitnessPal read API does not expose per-entry UUIDs for existing entries.
+    Entries logged elsewhere (e.g. the phone app) must be deleted in that app.
+
+    Args:
+        params: DeleteEntryInput with an optional entry_id.
+
+    Returns:
+        str: JSON confirmation of the deletion, or a list of deletable entries.
+    """
+    try:
+        client = get_mfp_client()
+
+        if params.entry_id:
+            delete_diary_entry(client, params.entry_id)
+            return json.dumps(
+                {
+                    "success": True,
+                    "message": f"Deleted diary entry {params.entry_id}",
+                    "entry_id": params.entry_id,
+                },
+                indent=2,
+            )
+
+        recent = list(reversed(load_entry_log()))[:25]
+        return json.dumps(
+            {
+                "deletable_entries": recent,
+                "count": len(recent),
+                "note": "Pass one of these 'id' values as entry_id to delete it. "
+                "Only entries created through this server are listed.",
+            },
+            indent=2,
+        )
+
+    except Exception as e:
+        return f"Error deleting entry: {str(e)}"
 
 
 @mcp.tool(
